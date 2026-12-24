@@ -78,6 +78,8 @@ extern "C" {
 
 	#if defined(USE_LEVELZERO)
 		#include <level_zero/zes_api.h>
+		#include <linux/perf_event.h>
+		#include <sys/syscall.h>
 	#endif
 #endif
 
@@ -316,8 +318,17 @@ namespace Gpu {
 				uint64_t free;
 			};
 
+			struct xe_pmu_engine {
+				int active_fd = -1;
+				int total_fd = -1;
+				uint64_t prev_active = 0;
+				uint64_t prev_total = 0;
+				bool has_prev = false;
+			};
+
 			zes_device_handle_t device = nullptr;
 			vector<engine_info> engines;
+			vector<xe_pmu_engine> xe_pmu_engines;
 			vector<memory_info> memory_modules;
 			zes_pwr_handle_t power_handle = nullptr;
 			zes_power_energy_counter_t power_stats{};
@@ -2174,7 +2185,95 @@ namespace Gpu {
 				}
 			}
 
-			if (engines.empty() and memory_modules.empty()
+			//? Fallback 1 for utilization: direct xe PMU via perf_event_open (works with CAP_PERFMON,
+			//? bypassing intel-compute-runtime's geteuid()==0 check in zesDeviceEnumEngineGroups).
+			if (engines.empty() and has_pci) {
+				const string pmu_name = fmt::format("xe_{:04x}_{:02x}_{:02x}.{:x}",
+					pci_props.address.domain, pci_props.address.bus,
+					pci_props.address.device, pci_props.address.function);
+				const fs::path pmu_root = fs::path("/sys/bus/event_source/devices") / pmu_name;
+				std::error_code ec;
+				if (fs::exists(pmu_root / "type", ec)) {
+					const auto parse_shift = [&](const string& field, uint32_t fallback) -> uint32_t {
+						const string raw = read_trimmed(pmu_root / "format" / field);
+						const auto colon = raw.find(':');
+						if (colon == string::npos) return fallback;
+						try { return (uint32_t)stoul(raw.substr(colon + 1)); } catch (...) { return fallback; }
+					};
+					const auto parse_event = [&](const string& ev, uint64_t fallback) -> uint64_t {
+						const string raw = read_trimmed(pmu_root / "events" / ev);
+						const auto eq = raw.find('=');
+						if (eq == string::npos) return fallback;
+						try { return stoull(raw.substr(eq + 1), nullptr, 0); } catch (...) { return fallback; }
+					};
+
+					uint32_t pmu_type = 0;
+					try { pmu_type = (uint32_t)stoul(read_trimmed(pmu_root / "type")); } catch (...) {}
+					if (pmu_type > 0) {
+						const uint32_t event_shift = parse_shift("event", 0);
+						const uint32_t inst_shift = parse_shift("engine_instance", 12);
+						const uint32_t class_shift = parse_shift("engine_class", 20);
+						const uint32_t gt_shift = parse_shift("gt", 60);
+						const uint64_t active_ev = parse_event("engine-active-ticks", 0x02);
+						const uint64_t total_ev = parse_event("engine-total-ticks", 0x03);
+
+						vector<uint32_t> gt_ids;
+						const fs::path pci_dir = fs::path("/sys/bus/pci/devices") / pci_bdf;
+						for (const auto& tile_e : fs::directory_iterator(pci_dir, ec)) {
+							if (not tile_e.is_directory(ec)) continue;
+							if (not tile_e.path().filename().string().starts_with("tile")) continue;
+							for (const auto& gt_e : fs::directory_iterator(tile_e.path(), ec)) {
+								const string gname = gt_e.path().filename().string();
+								if (gt_e.is_directory(ec) and gname.starts_with("gt")) {
+									try { gt_ids.push_back((uint32_t)stoul(gname.substr(2))); } catch (...) {}
+								}
+							}
+						}
+						if (gt_ids.empty()) gt_ids.push_back(0);
+
+						bool perm_denied = false;
+						for (const uint32_t gt : gt_ids) {
+							for (uint32_t cls = 0; cls <= 4 and not perm_denied; ++cls) {
+								for (uint32_t inst = 0; inst < 8; ++inst) {
+									const uint64_t base_cfg = ((uint64_t)gt << gt_shift)
+										| ((uint64_t)cls << class_shift)
+										| ((uint64_t)inst << inst_shift);
+									perf_event_attr attr_active{};
+									attr_active.type = pmu_type;
+									attr_active.size = sizeof(attr_active);
+									attr_active.config = base_cfg | (active_ev << event_shift);
+									attr_active.read_format = PERF_FORMAT_GROUP;
+									const int afd = (int)syscall(__NR_perf_event_open, &attr_active, -1, 0, -1, 0);
+									if (afd < 0) {
+										if (errno == EACCES or errno == EPERM) perm_denied = true;
+										break;
+									}
+									perf_event_attr attr_total{};
+									attr_total.type = pmu_type;
+									attr_total.size = sizeof(attr_total);
+									attr_total.config = base_cfg | (total_ev << event_shift);
+									const int tfd = (int)syscall(__NR_perf_event_open, &attr_total, -1, 0, afd, 0);
+									if (tfd < 0) {
+										close(afd);
+										break;
+									}
+									xe_pmu_engine eng{afd, tfd, 0, 0, false};
+									uint64_t buf[3]{};
+									if (read(afd, buf, sizeof(buf)) == (ssize_t)sizeof(buf) and buf[0] >= 2) {
+										eng.prev_active = buf[1];
+										eng.prev_total = buf[2];
+										eng.has_prev = true;
+									}
+									xe_pmu_engines.push_back(eng);
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if (engines.empty() and xe_pmu_engines.empty()
+				and memory_modules.empty()
 				and power_handle == nullptr and frequency_handle == nullptr
 				and temp_handle == nullptr and temp_hwmon_path.empty()) {
 				Logger::debug("Intel GPU: Level Zero Sysman telemetry is unavailable");
@@ -2240,6 +2339,11 @@ namespace Gpu {
 		bool shutdown() {
 			if (!initialized) return false;
 			engines.clear();
+			for (auto& eng : xe_pmu_engines) {
+				if (eng.total_fd >= 0) close(eng.total_fd);
+				if (eng.active_fd >= 0) close(eng.active_fd);
+			}
+			xe_pmu_engines.clear();
 			memory_modules.clear();
 			power_handle = nullptr;
 			power_limit = 0;
@@ -2258,7 +2362,7 @@ namespace Gpu {
 
 			if constexpr(is_init) {
 				gpus_slice->supported_functions = {
-					.gpu_utilization = not engines.empty(),
+					.gpu_utilization = (not engines.empty() or not xe_pmu_engines.empty()),
 					.mem_utilization = false,
 					.gpu_clock = frequency_handle != nullptr,
 					.mem_clock = false,
@@ -2393,6 +2497,26 @@ namespace Gpu {
 					//? Seed the graph for callers that expect a value immediately after init.
 					gpus_slice->gpu_percent.at("gpu-totals").push_back(0);
 				}
+			} else if (not xe_pmu_engines.empty()) {
+				double max_util = 0.0;
+				bool has_sample = false;
+				for (auto& eng : xe_pmu_engines) {
+					uint64_t buf[3]{};
+					if (read(eng.active_fd, buf, sizeof(buf)) != (ssize_t)sizeof(buf) or buf[0] < 2) continue;
+					if (eng.has_prev and buf[2] > eng.prev_total and buf[1] >= eng.prev_active) {
+						const double util = clamp((double)(buf[1] - eng.prev_active) * 100.0
+							/ (double)(buf[2] - eng.prev_total), 0.0, 100.0);
+						max_util = max(max_util, util);
+						has_sample = true;
+					}
+					eng.prev_active = buf[1];
+					eng.prev_total = buf[2];
+					eng.has_prev = true;
+				}
+				if (has_sample)
+					gpus_slice->gpu_percent.at("gpu-totals").push_back((long long)round(max_util));
+				else if constexpr(is_init)
+					gpus_slice->gpu_percent.at("gpu-totals").push_back(0);
 			} else if constexpr(is_init) {
 				//? Seed the graph when engine telemetry is unavailable so Cpu::draw doesn't abort on an empty deque.
 				gpus_slice->gpu_percent.at("gpu-totals").push_back(0);
