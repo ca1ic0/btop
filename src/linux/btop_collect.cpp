@@ -2315,6 +2315,9 @@ namespace Gpu {
 					//? Seed the graph for callers that expect a value immediately after init.
 					gpus_slice->gpu_percent.at("gpu-totals").push_back(0);
 				}
+			} else if constexpr(is_init) {
+				//? Seed the graph when engine telemetry is unavailable so Cpu::draw doesn't abort on an empty deque.
+				gpus_slice->gpu_percent.at("gpu-totals").push_back(0);
 			}
 
 			if (not memory_modules.empty()) {
