@@ -323,6 +323,9 @@ namespace Gpu {
 			zes_power_energy_counter_t power_stats{};
 			long long power_limit = 0;
 			zes_freq_handle_t frequency_handle = nullptr;
+			zes_temp_handle_t temp_handle = nullptr;
+			fs::path temp_hwmon_path;
+			long long temp_max = 100;
 
 			bool initialized = false;
 			bool init();
@@ -2102,8 +2105,78 @@ namespace Gpu {
 				}
 			}
 
+			vector<zes_temp_handle_t> temp_handles;
+			enumerate_handles(temp_handles, [](uint32_t* count, zes_temp_handle_t* handles) {
+				return zesDeviceEnumTemperatureSensors(device, count, handles);
+			});
+			for (const auto handle : temp_handles) {
+				zes_temp_properties_t properties{};
+				properties.stype = ZES_STRUCTURE_TYPE_TEMP_PROPERTIES;
+				double temp_c = 0.0;
+				if (zesTemperatureGetProperties(handle, &properties) == ZE_RESULT_SUCCESS
+					and zesTemperatureGetState(handle, &temp_c) == ZE_RESULT_SUCCESS) {
+					const bool preferred = properties.type == ZES_TEMP_SENSORS_GPU
+						or properties.type == ZES_TEMP_SENSORS_GLOBAL;
+					if (temp_handle == nullptr or preferred) {
+						temp_handle = handle;
+						if (properties.maxTemperature > 0)
+							temp_max = (long long)round(properties.maxTemperature);
+						if (preferred) break;
+					}
+				}
+			}
+
+			const auto read_trimmed = [](const fs::path& p) {
+				const string s = readfile(p);
+				return string(trim(s));
+			};
+
+			zes_pci_properties_t pci_props{};
+			pci_props.stype = ZES_STRUCTURE_TYPE_PCI_PROPERTIES;
+			const bool has_pci = (zesDevicePciGetProperties(device, &pci_props) == ZE_RESULT_SUCCESS);
+			const string pci_bdf = has_pci
+				? fmt::format("{:04x}:{:02x}:{:02x}.{:x}",
+					pci_props.address.domain, pci_props.address.bus,
+					pci_props.address.device, pci_props.address.function)
+				: "";
+
+			//? Fallback to PCI device hwmon when Sysman exposes no temperature sensor (e.g. xe driver).
+			if (temp_handle == nullptr and has_pci) {
+				const fs::path hwmon_root = fs::path("/sys/bus/pci/devices") / pci_bdf / "hwmon";
+				std::error_code ec;
+				if (fs::exists(hwmon_root, ec) and fs::is_directory(hwmon_root, ec)) {
+					fs::path fallback_input;
+					for (const auto& hwmon_entry : fs::directory_iterator(hwmon_root, ec)) {
+						if (not hwmon_entry.is_directory(ec)) continue;
+						for (const auto& entry : fs::directory_iterator(hwmon_entry.path(), ec)) {
+							const string fname = entry.path().filename().string();
+							if (not fname.starts_with("temp") or not fname.ends_with("_input")) continue;
+							const string prefix = fname.substr(0, fname.size() - 6);
+							const string label = read_trimmed(hwmon_entry.path() / (prefix + "_label"));
+							const bool preferred = (label == "pkg" or label == "gpu" or label == "edge");
+							if (preferred) {
+								temp_hwmon_path = entry.path();
+								const string crit = read_trimmed(hwmon_entry.path() / (prefix + "_crit"));
+								const string max_s = read_trimmed(hwmon_entry.path() / (prefix + "_max"));
+								try {
+									if (not crit.empty() and stoll(crit) > 0) temp_max = stoll(crit) / 1000;
+									else if (not max_s.empty() and stoll(max_s) > 0) temp_max = stoll(max_s) / 1000;
+								} catch (...) {}
+								break;
+							} else if (fallback_input.empty()) {
+								fallback_input = entry.path();
+							}
+						}
+						if (not temp_hwmon_path.empty()) break;
+					}
+					if (temp_hwmon_path.empty() and not fallback_input.empty())
+						temp_hwmon_path = fallback_input;
+				}
+			}
+
 			if (engines.empty() and memory_modules.empty()
-				and power_handle == nullptr and frequency_handle == nullptr) {
+				and power_handle == nullptr and frequency_handle == nullptr
+				and temp_handle == nullptr and temp_hwmon_path.empty()) {
 				Logger::debug("Intel GPU: Level Zero Sysman telemetry is unavailable");
 				device = nullptr;
 				return false;
@@ -2171,6 +2244,9 @@ namespace Gpu {
 			power_handle = nullptr;
 			power_limit = 0;
 			frequency_handle = nullptr;
+			temp_handle = nullptr;
+			temp_hwmon_path.clear();
+			temp_max = 100;
 			device = nullptr;
 			device_count = 0;
 			initialized = false;
@@ -2188,7 +2264,7 @@ namespace Gpu {
 					.mem_clock = false,
 					.pwr_usage = power_handle != nullptr,
 					.pwr_state = false,
-					.temp_info = false,
+					.temp_info = (temp_handle != nullptr or not temp_hwmon_path.empty()),
 					.mem_total = not memory_modules.empty(),
 					.mem_used = not memory_modules.empty(),
 					.pcie_txrx = false,
@@ -2198,6 +2274,8 @@ namespace Gpu {
 
 				gpus_slice->gpu_clock_speed = 0;
 				gpus_slice->pwr_usage = 0;
+				if (temp_max > 0)
+					gpus_slice->temp_max = temp_max;
 				if (power_limit > 0)
 					gpus_slice->pwr_max_usage = power_limit;
 				if (power_handle != nullptr)
@@ -2371,6 +2449,26 @@ namespace Gpu {
 				state.stype = ZES_STRUCTURE_TYPE_FREQ_STATE;
 				if (zesFrequencyGetState(frequency_handle, &state) == ZE_RESULT_SUCCESS and state.actual >= 0)
 					gpus_slice->gpu_clock_speed = (unsigned int)round(state.actual);
+			}
+
+			if (temp_handle != nullptr) {
+				double temp_c = 0.0;
+				if (zesTemperatureGetState(temp_handle, &temp_c) == ZE_RESULT_SUCCESS)
+					gpus_slice->temp.push_back((long long)round(temp_c));
+				else if constexpr(is_init)
+					gpus_slice->temp.push_back(0);
+			} else if (not temp_hwmon_path.empty()) {
+				const string content = readfile(temp_hwmon_path);
+				const string raw = string(trim(content));
+				bool pushed = false;
+				if (not raw.empty()) {
+					try {
+						gpus_slice->temp.push_back(stoll(raw) / 1000);
+						pushed = true;
+					} catch (...) {}
+				}
+				if (not pushed and is_init)
+					gpus_slice->temp.push_back(0);
 			}
 
 			return true;
